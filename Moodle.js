@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle 题库助手 - 云端版
 // @namespace    http://tampermonkey.net/
-// @version      4.6.3
+// @version      4.6.5
 // @description  qid 唯一键防重复、整门课程一键抓取（自动遍历所有 quiz 的 review 页）、引号脏数据清洗、限流退避、性能优化（防抖保存/DOM监听/状态刷新、归一化缓存、管理面板分片渲染）
 // @author       You
 // @updateURL    https://raw.githubusercontent.com/ZhangMouQWQ/automoodle/refs/heads/main/Moodle.js
@@ -143,8 +143,6 @@
 
                 console.log(`[Cloud] 合并诊断：云端 keys=${Object.keys(cloudData).length}，本地合并前=${beforeKeys}，合并后=${afterMerge}，migrateKeys 后=${afterMigrate}，新增=${inserted}，更新=${replaced}`);
                 FloatWindow.showToast(`☁️ 同步完成：新增 ${inserted} 题，更新 ${replaced} 题，云端共 ${result.count} 题`, 'success');
-                FloatWindow.updateStatus();
-                FloatWindow.showToast(`☁️ 同步完成：更新 ${updated} 题，云端共 ${result.count} 题`, 'success');
                 FloatWindow.updateStatus();
             } catch (e) {
                 console.error('[Cloud]', e);
