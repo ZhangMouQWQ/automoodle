@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle 题库助手 - 云端版
 // @namespace    http://tampermonkey.net/
-// @version      4.6.0
+// @version      4.6.1
 // @description  qid 唯一键防重复、整门课程一键抓取（自动遍历所有 quiz 的 review 页）、引号脏数据清洗、限流退避、性能优化（防抖保存/DOM监听/状态刷新、归一化缓存、管理面板分片渲染）
 // @author       You
 // @updateURL    https://raw.githubusercontent.com/ZhangMouQWQ/automoodle/refs/heads/main/Moodle.js
@@ -1496,13 +1496,13 @@
         showToast(msg, type = 'info') {
             const colors = { info: '#3b82f6', success: '#10b981', warning: '#f59e0b', error: '#ef4444' };
 
-            const existingToasts = document.querySelectorAll('.moodle-toast');
-            const offset = existingToasts.length * 56;
+            // 只保留最新一条提示，避免多次作答时提示框层层叠加、看起来像是计数在累积
+            document.querySelectorAll('.moodle-toast').forEach(t => t.remove());
 
             const toast = document.createElement('div');
             toast.className = 'moodle-toast';
             toast.style.cssText = `
-                position: fixed; top: ${20 + offset}px; left: 50%; transform: translateX(-50%) translateY(-20px);
+                position: fixed; top: 20px; left: 50%; transform: translateX(-50%) translateY(-20px);
                 background: ${colors[type] || colors.info}; color: white; padding: 12px 24px;
                 border-radius: 10px; font-size: 14px; font-weight: 500; box-shadow: 0 8px 24px rgba(0,0,0,0.15);
                 z-index: 9999999; opacity: 0; transition: all 0.3s ease; pointer-events: none; white-space: nowrap;
@@ -1518,12 +1518,7 @@
             setTimeout(() => {
                 toast.style.opacity = '0';
                 toast.style.transform = 'translateX(-50%) translateY(-20px)';
-                setTimeout(() => {
-                    toast.remove();
-                    document.querySelectorAll('.moodle-toast').forEach((t, i) => {
-                        t.style.top = (20 + i * 56) + 'px';
-                    });
-                }, 300);
+                setTimeout(() => toast.remove(), 300);
             }, 3000);
         }
     };
