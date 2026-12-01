@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle 题库助手 - 云端版
 // @namespace    http://tampermonkey.net/
-// @version      4.6.1
+// @version      4.6.2
 // @description  qid 唯一键防重复、整门课程一键抓取（自动遍历所有 quiz 的 review 页）、引号脏数据清洗、限流退避、性能优化（防抖保存/DOM监听/状态刷新、归一化缓存、管理面板分片渲染）
 // @author       You
 // @updateURL    https://raw.githubusercontent.com/ZhangMouQWQ/automoodle/refs/heads/main/Moodle.js
@@ -93,13 +93,23 @@
     /* ==================== 全局状态锁 ==================== */
     let isCapturing = false;
     let isSyncing = false;
+    let syncQueued = false;   // 同步请求被锁挡住时排队，锁释放后重试一次
     let hadFeedbackOnLoad = false;
     let lastUrl = location.href;
 
     /* ==================== 云端 API ==================== */
     const CloudAPI = {
         async sync() {
-            if (!CLOUD_CONFIG.enabled || isSyncing) return;
+            if (!CLOUD_CONFIG.enabled) return;
+            // 上一次同步尚未结束（锁 3 秒内）时不再静默丢弃，而是排队等待锁释放后重试，
+            // 避免页面快速跳转时抓取后的自动同步被吞掉，看起来像是本地题库不更新
+            if (isSyncing) {
+                if (!syncQueued) {
+                    syncQueued = true;
+                    setTimeout(() => { syncQueued = false; this.sync(); }, 3500);
+                }
+                return;
+            }
             isSyncing = true;
             try {
                 const cloudData = await cloudRequest('GET');
@@ -131,7 +141,8 @@
                 console.error('[Cloud]', e);
                 FloatWindow.showToast('⚠️ 云端同步失败: ' + e.message, 'warning');
             } finally {
-                setTimeout(() => { isSyncing = false; }, 3000);
+                // 同步结束后短暂防抖即可，原来固定锁 3 秒导致快速页面跳转时后续同步被吞
+                setTimeout(() => { isSyncing = false; }, 500);
             }
         },
 
@@ -165,7 +176,14 @@
         },
 
         async upload() {
-            if (!CLOUD_CONFIG.enabled || isSyncing) return;
+            if (!CLOUD_CONFIG.enabled) return;
+            if (isSyncing) {
+                if (!syncQueued) {
+                    syncQueued = true;
+                    setTimeout(() => { syncQueued = false; this.upload(); }, 3500);
+                }
+                return;
+            }
             isSyncing = true;
             try {
                 const result = await cloudRequest('POST', bank.data);
@@ -174,7 +192,7 @@
                 console.error('[Cloud]', e);
                 FloatWindow.showToast('⚠️ 云端上传失败', 'warning');
             } finally {
-                setTimeout(() => { isSyncing = false; }, 3000);
+                setTimeout(() => { isSyncing = false; }, 500);
             }
         }
     };
