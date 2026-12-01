@@ -117,7 +117,8 @@
                 // 云端存的 key 是录入端当时生成的（可能是题干截断键），
                 // 直接用云端 key 合并会把本地已有的同题（题干键）漏掉、造成重复计数。
                 // 统一按记录的 qid 归一到 q_<qid> 键，和本地 import/migrateKeys 的行为一致。
-                let updated = 0;
+                let inserted = 0, replaced = 0;
+                const beforeKeys = Object.keys(bank.data).length;
                 for (const rawKey in cloudData) {
                     const rec = cloudData[rawKey];
                     if (!rec || !rec.title) continue;
@@ -125,22 +126,24 @@
                     const local = bank.data[key];
                     if (!local) {
                         bank.data[key] = rec;
-                        updated++;
+                        inserted++;
                     } else if ((rec.time || 0) > (local.time || 0)) {
                         bank.data[key] = rec;
-                        updated++;
+                        replaced++;
                     } else if ((rec.time || 0) === (local.time || 0) && (rec.count || 0) > (local.count || 0)) {
                         bank.data[key] = rec;
-                        updated++;
+                        replaced++;
                     }
                 }
+                const afterMerge = Object.keys(bank.data).length;
                 bank.migrateKeys();
+                const afterMigrate = Object.keys(bank.data).length;
                 bank.save();
                 const result = await cloudRequest('POST', bank.data);
 
-                const localTotal = Object.keys(bank.data).length;
-                const cloudKeys = Object.keys(cloudData).length;
-                console.log(`[Cloud] 合并诊断：云端 keys=${cloudKeys}，本地合并后=${localTotal}，本次更新=${updated}`);
+                console.log(`[Cloud] 合并诊断：云端 keys=${Object.keys(cloudData).length}，本地合并前=${beforeKeys}，合并后=${afterMerge}，migrateKeys 后=${afterMigrate}，新增=${inserted}，更新=${replaced}`);
+                FloatWindow.showToast(`☁️ 同步完成：新增 ${inserted} 题，更新 ${replaced} 题，云端共 ${result.count} 题`, 'success');
+                FloatWindow.updateStatus();
                 FloatWindow.showToast(`☁️ 同步完成：更新 ${updated} 题，云端共 ${result.count} 题`, 'success');
                 FloatWindow.updateStatus();
             } catch (e) {
