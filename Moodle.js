@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle 题库助手 - 云端版
 // @namespace    http://tampermonkey.net/
-// @version      4.6.2
+// @version      4.6.3
 // @description  qid 唯一键防重复、整门课程一键抓取（自动遍历所有 quiz 的 review 页）、引号脏数据清洗、限流退避、性能优化（防抖保存/DOM监听/状态刷新、归一化缓存、管理面板分片渲染）
 // @author       You
 // @updateURL    https://raw.githubusercontent.com/ZhangMouQWQ/automoodle/refs/heads/main/Moodle.js
@@ -114,10 +114,14 @@
             try {
                 const cloudData = await cloudRequest('GET');
 
+                // 云端存的 key 是录入端当时生成的（可能是题干截断键），
+                // 直接用云端 key 合并会把本地已有的同题（题干键）漏掉、造成重复计数。
+                // 统一按记录的 qid 归一到 q_<qid> 键，和本地 import/migrateKeys 的行为一致。
                 let updated = 0;
-                for (const key in cloudData) {
-                    const rec = cloudData[key];
+                for (const rawKey in cloudData) {
+                    const rec = cloudData[rawKey];
                     if (!rec || !rec.title) continue;
+                    const key = rec.qid ? 'q_' + rec.qid : rawKey;
                     const local = bank.data[key];
                     if (!local) {
                         bank.data[key] = rec;
@@ -132,9 +136,11 @@
                 }
                 bank.migrateKeys();
                 bank.save();
-                // 排序操作本身 O(n log n)，只在最终展示时做一次即可
                 const result = await cloudRequest('POST', bank.data);
 
+                const localTotal = Object.keys(bank.data).length;
+                const cloudKeys = Object.keys(cloudData).length;
+                console.log(`[Cloud] 合并诊断：云端 keys=${cloudKeys}，本地合并后=${localTotal}，本次更新=${updated}`);
                 FloatWindow.showToast(`☁️ 同步完成：更新 ${updated} 题，云端共 ${result.count} 题`, 'success');
                 FloatWindow.updateStatus();
             } catch (e) {
@@ -151,9 +157,10 @@
             try {
                 const cloudData = await cloudRequest('GET');
                 let updated = 0;
-                for (const key in cloudData) {
-                    const rec = cloudData[key];
+                for (const rawKey in cloudData) {
+                    const rec = cloudData[rawKey];
                     if (!rec || !rec.title) continue;
+                    const key = rec.qid ? 'q_' + rec.qid : rawKey;
                     const local = bank.data[key];
                     if (!local) {
                         bank.data[key] = rec;
