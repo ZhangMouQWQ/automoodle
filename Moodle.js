@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Moodle 题库助手 - 云端版
 // @namespace    http://tampermonkey.net/
-// @version      4.6.5
+// @version      4.6.6
 // @description  qid 唯一键防重复、整门课程一键抓取（自动遍历所有 quiz 的 review 页）、引号脏数据清洗、限流退避、性能优化（防抖保存/DOM监听/状态刷新、归一化缓存、管理面板分片渲染）
-// @author       You
+// @author       github.ZhangMouQWQ
 // @updateURL    https://raw.githubusercontent.com/ZhangMouQWQ/automoodle/refs/heads/main/Moodle.js
 // @downloadURL  https://raw.githubusercontent.com/ZhangMouQWQ/automoodle/refs/heads/main/Moodle.js
 // @match        https://moodle.syxy.ouchn.cn/*
@@ -295,15 +295,19 @@
         }
 
         // 旧数据是按「题干截断键」存的，这里用完整题干精确认领，
-        // 只有完整题干一致才认为同题，避免碰撞键误伤。
-        findLegacyByFullTitle(title, type) {
+        // 同时要求选项集合一致，避免「题干相同但科目/选项不同」的题被误认领。
+        findLegacyByFullTitle(title, type, options) {
             const full = this.normalizeFullCached(title);
+            const optKey = (options || []).map(o => String(o).trim()).sort().join('\n');
             for (const k in this.data) {
                 const rec = this.data[k];
                 if (!rec || !rec.title || rec.qid) continue;
-                if (this.normalizeFullCached(rec.title) === full) {
-                    return { key: k, record: rec };
+                if (this.normalizeFullCached(rec.title) !== full) continue;
+                const recOptKey = (rec.options || []).map(o => String(o).trim()).sort().join('\n');
+                if (options && options.length > 0 && rec.options && rec.options.length > 0 && recOptKey !== optKey) {
+                    continue; // 题干相同但选项不同，是另一道题，不能认领
                 }
+                return { key: k, record: rec };
             }
             return null;
         }
@@ -326,8 +330,9 @@
 
             // 页面有 qid 时，除了当前键，还要认领「同题但没 qid」的旧记录：
             // 云端已有 q_<qid> 而本地残留旧题干键时，不认领就会留下两份。
+            // 必须传入选项做一致性校验，防止「题干相同但选项不同」的题被误认领。
             if (qid) {
-                const legacy = this.findLegacyByFullTitle(title, type);
+                const legacy = this.findLegacyByFullTitle(title, type, cleanOptions);
                 if (legacy && legacy.key !== key) {
                     if (!existing) {
                         existing = legacy.record;
@@ -535,11 +540,18 @@
                 if (!rec || !rec.qid || !rec.title) continue;
                 qidIndex[this.normalizeFullCached(rec.title)] = k;
             }
+            // 题干相同不代表同题：不同科目的题可能题干恰好一样，但选项/qid 不同。
+            // 合并必须同时满足「归一化题干相同」且「选项集合一致」，避免误合并。
+            const optionsEqual = (a, b) => {
+                const sa = (a.options || []).map(o => String(o).trim()).sort().join('\n');
+                const sb = (b.options || []).map(o => String(o).trim()).sort().join('\n');
+                return sa === sb;
+            };
             for (const k of Object.keys(this.data)) {
                 const rec = this.data[k];
                 if (!rec || rec.qid || !rec.title) continue;
                 const twin = qidIndex[this.normalizeFullCached(rec.title)];
-                if (twin && twin !== k) {
+                if (twin && twin !== k && optionsEqual(this.data[twin], rec)) {
                     const a = this.data[twin], b = rec;
                     const keep = (b.time || 0) > (a.time || 0) ? b : a;
                     this.data[twin] = Object.assign({}, a, b, keep, {
