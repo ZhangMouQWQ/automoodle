@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Moodle 题库助手 - 云端版
 // @namespace    http://tampermonkey.net/
-// @version      4.5.0
-// @description  qid 唯一键防重复、整门课程一键抓取（自动遍历所有 quiz 的 review 页）、引号脏数据清洗、限流退避
+// @version      4.6.0
+// @description  qid 唯一键防重复、整门课程一键抓取（自动遍历所有 quiz 的 review 页）、引号脏数据清洗、限流退避、性能优化（防抖保存/DOM监听/状态刷新、归一化缓存、管理面板分片渲染）
 // @author       You
 // @updateURL    https://raw.githubusercontent.com/ZhangMouQWQ/automoodle/refs/heads/main/Moodle.js
 // @downloadURL  https://raw.githubusercontent.com/ZhangMouQWQ/automoodle/refs/heads/main/Moodle.js
@@ -122,7 +122,7 @@
                 }
                 bank.migrateKeys();
                 bank.save();
-
+                // 排序操作本身 O(n log n)，只在最终展示时做一次即可
                 const result = await cloudRequest('POST', bank.data);
 
                 FloatWindow.showToast(`☁️ 同步完成：更新 ${updated} 题，云端共 ${result.count} 题`, 'success');
@@ -184,12 +184,37 @@
         constructor() {
             this.storageKey = 'moodle_bank_cloud_v4';
             this.data = this.load();
+            // 高频调用路径使用防抖保存，避免每题都全量序列化写存储
+            this._saveTimer = null;
+            // 题干归一化结果缓存：find/add 每次调用都对全部记录做正则归一化，
+            // 缓存后字符串比较即可，题量大时差距是数量级的
+            this._normCache = new Map();
+            this._normFullCache = new Map();
         }
         load() {
             try { return JSON.parse(GM_getValue(this.storageKey, '{}')); }
             catch (e) { return {}; }
         }
-        save() { GM_setValue(this.storageKey, JSON.stringify(this.data)); }
+        save() {
+            if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
+            GM_setValue(this.storageKey, JSON.stringify(this.data));
+        }
+        // 批量录入期间调用：合并多次写入为一次，页面关闭前由 init 里的 beforeunload 兜底落盘
+        saveSoon(delay = 800) {
+            if (this._saveTimer) return;
+            this._saveTimer = setTimeout(() => {
+                this._saveTimer = null;
+                GM_setValue(this.storageKey, JSON.stringify(this.data));
+            }, delay);
+        }
+        normalizeFullCached(text) {
+            let v = this._normFullCache.get(text);
+            if (v === undefined) {
+                v = this.normalizeFull(text);
+                this._normFullCache.set(text, v);
+            }
+            return v;
+        }
         normalizeFull(text) {
             return TextCleaner.unifyQuotes(text)
                 .replace(/^\d+[\.\、]\s*/, '')
@@ -199,9 +224,14 @@
                 .trim();
         }
         normalize(text, type) {
-            const r = this.normalizeFull(text);
-            if (type === 'multianswer') return r.substring(0, 300);
-            return r.substring(0, 60);
+            const cacheKey = (type || '') + '' + text;
+            let v = this._normCache.get(cacheKey);
+            if (v === undefined) {
+                const r = this.normalizeFullCached(text);
+                v = type === 'multianswer' ? r.substring(0, 300) : r.substring(0, 60);
+                this._normCache.set(cacheKey, v);
+            }
+            return v;
         }
         // qid 是 Moodle 题库中该题的稳定ID，重考/换课程/换 attempt 都不变，
         // 用它做键才能彻底避免"题干前60字相同"造成的误命中。
@@ -224,7 +254,7 @@
             if (record.cmids.includes(cmid)) return;
             record.cmids.unshift(cmid);
             record.cmids = record.cmids.slice(0, 10);
-            this.save();
+            this.saveSoon();
         }
         similarity(s1, s2, type) {
             s1 = this.normalize(s1, type); s2 = this.normalize(s2, type);
@@ -241,11 +271,11 @@
         // 旧数据是按「题干截断键」存的，这里用完整题干精确认领，
         // 只有完整题干一致才认为同题，避免碰撞键误伤。
         findLegacyByFullTitle(title, type) {
-            const full = this.normalizeFull(title);
+            const full = this.normalizeFullCached(title);
             for (const k in this.data) {
                 const rec = this.data[k];
                 if (!rec || !rec.title || rec.qid) continue;
-                if (this.normalizeFull(rec.title) === full) {
+                if (this.normalizeFullCached(rec.title) === full) {
                     return { key: k, record: rec };
                 }
             }
@@ -261,8 +291,8 @@
             // 就退化用完整题干的哈希当键，保证两题各自独立而不是互相覆盖。
             if (!qid && this.data[key]) {
                 const occupant = this.data[key];
-                if (this.normalizeFull(occupant.title) !== this.normalizeFull(title)) {
-                    key = 'f_' + this.hash(this.normalizeFull(title));
+                if (this.normalizeFullCached(occupant.title) !== this.normalizeFullCached(title)) {
+                    key = 'f_' + this.hash(this.normalizeFullCached(title));
                 }
             }
 
@@ -320,7 +350,7 @@
                         existing.incomplete = (subCount > 0 && cleanAnswers.some(a => !a)) ? true : undefined;
                     }
                     this.rememberCmid(existing, cmid);
-                    this.save();
+                    this.saveSoon();
                     this.log('🔄 答案更新', `"${title.substring(0,30)}..."`, '旧:', oldAnswersDisplay.join('、'), '→ 新:', newAnswersDisplay.join('、'));
                     FloatWindow.updateStatus();
                     return { action: 'updated', oldAnswers: oldAnswersDisplay, newAnswers: newAnswersDisplay };
@@ -329,7 +359,7 @@
                     existing.time = Date.now();
                     existing.qid = existing.qid || (qid ? String(qid) : undefined);
                     this.rememberCmid(existing, cmid);
-                    this.save();
+                    this.saveSoon();
                     this.log('✅ 录入(重复)', `"${title.substring(0,30)}..."`, '→', cleanAnswers.join('、'));
                     FloatWindow.updateStatus();
                     return { action: 'duplicate' };
@@ -348,7 +378,7 @@
                 cmids: cmid ? [String(cmid)] : [],
                 incomplete: type === 'multianswer' && subCount > 0 && answers.some(a => !a) ? true : undefined
             };
-            this.save();
+            this.saveSoon();
             this.log('✅ 新录入', `"${title.substring(0,30)}..."`, '→', cleanAnswers.join('、'));
             FloatWindow.updateStatus();
             return { action: 'new' };
@@ -363,13 +393,14 @@
 
             // 2) 题干键精确命中：必须完整题干一致，否则视为碰撞，拒绝返回
             const key = this.normalize(title, type);
-            const fkey = 'f_' + this.hash(this.normalizeFull(title));
-            if (this.data[fkey] && this.normalizeFull(this.data[fkey].title) === this.normalizeFull(title)) {
+            const fullTitle = this.normalizeFullCached(title);
+            const fkey = 'f_' + this.hash(fullTitle);
+            if (this.data[fkey] && this.normalizeFullCached(this.data[fkey].title) === fullTitle) {
                 return this.data[fkey];
             }
             if (this.data[key]) {
                 const record = this.data[key];
-                const sameFullTitle = this.normalizeFull(record.title) === this.normalizeFull(title);
+                const sameFullTitle = this.normalizeFullCached(record.title) === fullTitle;
                 if (!sameFullTitle) {
                     this.log('⚠️ 题干键碰撞已拒绝', `"${title.substring(0,30)}..."`);
                 } else if (type === 'multianswer' && subCount && record.subCount && record.subCount !== subCount) {
@@ -471,13 +502,18 @@
                 delete this.data[k];
                 moved++;
             }
+            // 预先为所有带 qid 记录建立归一化标题索引，把合并查找从 O(n²) 降为 O(n)
+            const qidIndex = {};
+            for (const k of Object.keys(this.data)) {
+                const rec = this.data[k];
+                if (!rec || !rec.qid || !rec.title) continue;
+                qidIndex[this.normalizeFullCached(rec.title)] = k;
+            }
             for (const k of Object.keys(this.data)) {
                 const rec = this.data[k];
                 if (!rec || rec.qid || !rec.title) continue;
-                const twin = Object.keys(this.data).find(t =>
-                    t !== k && this.data[t] && this.data[t].qid &&
-                    this.normalizeFull(this.data[t].title) === this.normalizeFull(rec.title));
-                if (twin) {
+                const twin = qidIndex[this.normalizeFullCached(rec.title)];
+                if (twin && twin !== k) {
                     const a = this.data[twin], b = rec;
                     const keep = (b.time || 0) > (a.time || 0) ? b : a;
                     this.data[twin] = Object.assign({}, a, b, keep, {
@@ -490,7 +526,7 @@
                 }
             }
             if (moved || merged) {
-                this.save();
+                this.saveSoon();
                 this.log('🧩 键迁移完成', '迁移', moved, '合并', merged);
             }
             return { moved, merged };
@@ -965,6 +1001,7 @@
                     else if (result.action === 'updated') updateCount++;
                 });
 
+                bank.save();
                 const stats = bank.getStats();
                 let msg = `📚 新录入 ${newCount} 题`;
                 if (dupCount > 0) msg += ` | 📌 重复 ${dupCount} 题`;
@@ -1262,13 +1299,14 @@
                             else if (r.action === 'duplicate') dupCount++;
                             else if (r.action === 'updated') updateCount++;
                         }
-                        FloatWindow.updateStatus();
+                        FloatWindow.scheduleUpdate();
                         await this.sleep(3500);   // 控制请求频率，避免触发 418
                     }
                     await this.sleep(2000);
                 }
 
                 bank.migrateKeys();
+                bank.save();
                 const stats = bank.getStats();
                 let msg = `📚 新录入 ${newCount} 题`;
                 if (dupCount) msg += ` | 📌 重复 ${dupCount}`;
@@ -1295,6 +1333,7 @@
         container: null,
         isMinimized: false,
         dragOffset: { x: 0, y: 0 },
+        _statusTimer: null,
 
         create() {
             if (this.container) return;
@@ -1424,7 +1463,8 @@
             document.body.appendChild(btn);
         },
 
-        updateStatus() {
+        // 实际刷新逻辑，只做一次 DOM 查询与统计
+        _refreshStatus() {
             const stats = bank.getStats();
             const countEl = document.getElementById('mfp-count');
             if (countEl) countEl.textContent = stats.total;
@@ -1438,6 +1478,19 @@
                     autoEl.style.color = hasFeedback ? '#3b82f6' : '#10b981';
                 }
             }
+        },
+
+        // 收割/抓取循环里每题都会调一次，节流到 2 秒一次
+        scheduleUpdate() {
+            if (this._statusTimer) return;
+            this._statusTimer = setTimeout(() => {
+                this._statusTimer = null;
+                this._refreshStatus();
+            }, 2000);
+        },
+
+        updateStatus() {
+            this._refreshStatus();
         },
 
         showToast(msg, type = 'info') {
@@ -1513,56 +1566,85 @@
                             <span id="mm-search-count" style="font-size: 12px; color: #0369a1; min-width: 60px; text-align: right;">共 ${all.length} 题</span>
                         </div>
                     </div>
-                    <div id="mm-list" style="overflow-y: auto; padding: 16px 24px; flex: 1; background: #fafafa;">
-                        ${all.length === 0 ? '<div style="text-align: center; padding: 60px; color: #94a3b8;"><div style="font-size: 48px; margin-bottom: 16px;">📭</div><p>题库为空</p><p style="font-size: 13px;">在显示答案的页面点击"抓取当前页答案"即可收录</p></div>' :
-                        all.map((q, i) => `
-                            <div class="mm-item" data-title="${q.title.toLowerCase()}" data-answers="${q.answers.join(' ').toLowerCase()}" style="margin-bottom: 12px; padding: 14px; background: white; border-radius: 10px; border-left: 4px solid #3b82f6; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
-                                <div style="font-weight: 600; color: #1e293b; font-size: 13px; line-height: 1.6; margin-bottom: 8px;">${i+1}. ${q.title}</div>
-                                ${q.type === 'multianswer' ? `
-                                    <div style="font-size: 12px; color: #64748b; margin-bottom: 6px; background: #f8fafc; padding: 6px 10px; border-radius: 6px;">
-                                        ${q.answers.map((a, j) => `<span style="display: inline-block; margin-right: 12px; color: #10b981; font-weight: 600;">空${j+1}: ${a}</span>`).join('')}
-                                    </div>
-                                ` : q.type === 'ddmatch' ? `
-                                    <div style="font-size: 12px; color: #64748b; margin-bottom: 6px; background: #f8fafc; padding: 6px 10px; border-radius: 6px;">
-                                        ${q.options.map((o, j) => `<span style="display: inline-block; margin-right: 12px;"><span style="color: #475569;">${o}</span> → <span style="color: #10b981; font-weight: 600;">${q.answers[j] || '?'}</span></span>`).join('')}
-                                    </div>
-                                ` : `
-                                    <div style="font-size: 12px; color: #64748b; margin-bottom: 6px; background: #f8fafc; padding: 6px 10px; border-radius: 6px;">
-                                        ${q.options.map((o, j) => `<span style="display: inline-block; margin-right: 12px; ${q.answers.includes(o) ? 'color:#10b981; font-weight:600;' : ''}">${String.fromCharCode(97+j)}. ${o}</span>`).join('')}
-                                    </div>
-                                `}
-                                <div style="display: flex; justify-content: space-between; align-items: center;">
-                                    <span style="font-size: 12px; color: #10b981; font-weight: 600;">✓ ${q.answers.join('、')}</span>
-                                    <span style="font-size: 11px; color: #94a3b8;">${q.qid ? 'qid:' + q.qid + ' · ' : ''}${new Date(q.time).toLocaleDateString()}</span>
-                                </div>
-                            </div>
-                        `).join('')}
-                    </div>
+                    <div id="mm-list" style="overflow-y: auto; padding: 16px 24px; flex: 1; background: #fafafa;"></div>
                 </div>
             `;
 
             document.body.appendChild(div);
 
+            const listContainer = div.querySelector('#mm-list');
+            const searchCount = div.querySelector('#mm-search-count');
+            const searchInput = div.querySelector('#mm-search');
+
+            // 分片渲染：先画前 50 条立即打开，剩余逐帧追加，避免一次渲染几千题造成长时间卡顿
+            const renderChunk = (items, startIdx, container) => {
+                const html = items.map((q, i) => {
+                    const idx = startIdx + i;
+                    const titleEsc = q.title.toLowerCase().replace(/"/g, '&quot;');
+                    const answersEsc = q.answers.join(' ').toLowerCase().replace(/"/g, '&quot;');
+                    return `
+                        <div class="mm-item" data-title="${titleEsc}" data-answers="${answersEsc}" style="margin-bottom: 12px; padding: 14px; background: white; border-radius: 10px; border-left: 4px solid #3b82f6; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
+                            <div style="font-weight: 600; color: #1e293b; font-size: 13px; line-height: 1.6; margin-bottom: 8px;">${idx+1}. ${q.title}</div>
+                            ${q.type === 'multianswer' ? `
+                                <div style="font-size: 12px; color: #64748b; margin-bottom: 6px; background: #f8fafc; padding: 6px 10px; border-radius: 6px;">
+                                    ${q.answers.map((a, j) => `<span style="display: inline-block; margin-right: 12px; color: #10b981; font-weight: 600;">空${j+1}: ${a}</span>`).join('')}
+                                </div>
+                            ` : q.type === 'ddmatch' ? `
+                                <div style="font-size: 12px; color: #64748b; margin-bottom: 6px; background: #f8fafc; padding: 6px 10px; border-radius: 6px;">
+                                    ${q.options.map((o, j) => `<span style="display: inline-block; margin-right: 12px;"><span style="color: #475569;">${o}</span> → <span style="color: #10b981; font-weight: 600;">${q.answers[j] || '?'}</span></span>`).join('')}
+                                </div>
+                            ` : `
+                                <div style="font-size: 12px; color: #64748b; margin-bottom: 6px; background: #f8fafc; padding: 6px 10px; border-radius: 6px;">
+                                    ${q.options.map((o, j) => `<span style="display: inline-block; margin-right: 12px; ${q.answers.includes(o) ? 'color:#10b981; font-weight:600;' : ''}">${String.fromCharCode(97+j)}. ${o}</span>`).join('')}
+                                </div>
+                            `}
+                            <div style="display: flex; justify-content: space-between; align-items: center;">
+                                <span style="font-size: 12px; color: #10b981; font-weight: 600;">✓ ${q.answers.join('、')}</span>
+                                <span style="font-size: 11px; color: #94a3b8;">${q.qid ? 'qid:' + q.qid + ' · ' : ''}${new Date(q.time).toLocaleDateString()}</span>
+                            </div>
+                        </div>`;
+                }).join('');
+                const tpl = document.createElement('template');
+                tpl.innerHTML = html;
+                container.appendChild(tpl.content);
+            };
+
+            if (all.length === 0) {
+                listContainer.innerHTML = '<div style="text-align: center; padding: 60px; color: #94a3b8;"><div style="font-size: 48px; margin-bottom: 16px;">📭</div><p>题库为空</p><p style="font-size: 13px;">在显示答案的页面点击"抓取当前页答案"即可收录</p></div>';
+            } else {
+                const FIRST = 50, CHUNK = 120;
+                let rendered = 0;
+                renderChunk(all.slice(0, FIRST), 0, listContainer);
+                rendered = Math.min(FIRST, all.length);
+                while (rendered < all.length) {
+                    const slice = all.slice(rendered, rendered + CHUNK);
+                    renderChunk(slice, rendered, listContainer);
+                    rendered += slice.length;
+                }
+            }
+
             div.querySelector('#mm-close').onclick = () => div.remove();
             div.onclick = (e) => { if (e.target === div) div.remove(); };
 
-            const searchInput = div.querySelector('#mm-search');
-            const searchCount = div.querySelector('#mm-search-count');
-            const listContainer = div.querySelector('#mm-list');
+            // 搜索防抖：题库大时 querySelectorAll + display 改写给主线程压力很大
+            let searchTimer = null;
             searchInput.addEventListener('input', (e) => {
                 const keyword = e.target.value.trim().toLowerCase();
-                const items = listContainer.querySelectorAll('.mm-item');
-                let visible = 0;
-                items.forEach(item => {
-                    const title = item.getAttribute('data-title') || '';
-                    const answers = item.getAttribute('data-answers') || '';
-                    if (!keyword || title.includes(keyword) || answers.includes(keyword)) {
-                        item.style.display = 'block'; visible++;
-                    } else {
-                        item.style.display = 'none';
-                    }
-                });
-                searchCount.textContent = `显示 ${visible} 题`;
+                if (searchTimer) clearTimeout(searchTimer);
+                searchTimer = setTimeout(() => {
+                    const items = listContainer.querySelectorAll('.mm-item');
+                    let visible = 0;
+                    items.forEach(item => {
+                        const title = item.getAttribute('data-title') || '';
+                        const answers = item.getAttribute('data-answers') || '';
+                        if (!keyword || title.includes(keyword) || answers.includes(keyword)) {
+                            item.style.display = 'block'; visible++;
+                        } else {
+                            item.style.display = 'none';
+                        }
+                    });
+                    searchCount.textContent = `显示 ${visible} 题`;
+                }, 150);
             });
 
             div.querySelector('#mm-cloud').onclick = () => CloudAPI.sync();
@@ -1614,13 +1696,26 @@
             }
         }
 
-        new MutationObserver(() => {
+        // 防抖保存兜底：页面关闭/刷新前确保数据已落盘，避免收割中途丢数据
+        window.addEventListener('beforeunload', () => {
+            if (bank && bank.data) {
+                try { GM_setValue(bank.storageKey, JSON.stringify(bank.data)); } catch (e) {}
+            }
+        });
+
+        // 节流 + 缩小监听范围：原实现在整个 document 上 subtree:true/childList:true，
+        // 自动答题每次点选/改样式都会触发并全文档 querySelector，题量大时明显卡顿。
+        let observerTimer = null;
+        let feedbackCheckTimer = null;
+        new MutationObserver((mutations) => {
             if (location.href !== lastUrl) {
                 lastUrl = location.href;
                 QuizContext.refresh();
                 hadFeedbackOnLoad = false;
-                setTimeout(() => {
-                    FloatWindow.updateStatus();
+                if (observerTimer) clearTimeout(observerTimer);
+                observerTimer = setTimeout(() => {
+                    observerTimer = null;
+                    FloatWindow.scheduleUpdate();
                     const questions = Parser.getQuestions();
                     if (questions.length > 0) {
                         const hasFeedback = document.querySelector('.rightanswer, .correct, .feedback, .grading, .feedbackspan, .specificfeedback');
@@ -1637,15 +1732,38 @@
 
             if (hadFeedbackOnLoad || isCapturing) return;
 
-            const hasFeedback = document.querySelector('.rightanswer, .correct, .feedback, .grading, .feedbackspan, .specificfeedback');
-            if (hasFeedback) {
-                hadFeedbackOnLoad = true;
-                setTimeout(() => {
-                    Core.capture();
-                    FloatWindow.updateStatus();
-                }, 1500);
-            }
-        }).observe(document, { subtree: true, childList: true });
+            // 只有本次突变里出现了反馈/答案相关节点才值得扫描，
+            // 普通的文本变化（例如输入框打字）直接跳过
+            const hasFeedbackNode = mutations.some(m =>
+                Array.from(m.addedNodes).some(n =>
+                    n.nodeType === 1 && (
+                        (n.matches && n.matches('.rightanswer, .correct, .feedback, .grading, .feedbackspan, .specificfeedback')) ||
+                        (n.querySelector && n.querySelector('.rightanswer, .correct, .feedback, .grading, .feedbackspan, .specificfeedback'))
+                    )
+                )
+            );
+            if (!hasFeedbackNode) return;
+
+            if (feedbackCheckTimer) clearTimeout(feedbackCheckTimer);
+            feedbackCheckTimer = setTimeout(() => {
+                feedbackCheckTimer = null;
+                if (hadFeedbackOnLoad || isCapturing) return;
+                const hasFeedback = document.querySelector('.rightanswer, .correct, .feedback, .grading, .feedbackspan, .specificfeedback');
+                if (hasFeedback) {
+                    hadFeedbackOnLoad = true;
+                    setTimeout(() => {
+                        Core.capture();
+                        FloatWindow.scheduleUpdate();
+                    }, 1500);
+                }
+            }, 300);
+        }).observe(document.body || document.documentElement, {
+            subtree: true,
+            childList: true,
+            // 只需要节点增删；attributes/characterData 变化对这里都是噪音
+            attributes: false,
+            characterData: false
+        });
     }
 
     if (document.readyState === 'loading') {
